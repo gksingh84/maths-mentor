@@ -13,6 +13,7 @@ import { Prisma, PrismaClient, type QuizMode } from '@prisma/client';
 import { Server } from 'socket.io';
 import { z } from 'zod';
 import nodemailer from 'nodemailer';
+import { gamingArenaRouter, setGamingArenaSocketServer, setGamingArenaAIQuizGenerator, type AIGameQuestion } from './gamingArena.js';
 
 const prisma = new PrismaClient();
 const db: any = prisma;
@@ -25,6 +26,7 @@ const io = new Server(httpServer, {
   },
   maxHttpBufferSize: 5e7, // 50MB for whiteboard vectors/slides
 });
+setGamingArenaSocketServer(io);
 const port = Number(process.env.PORT ?? 4000);
 const rawSecret = process.env.SESSION_SECRET;
 const secret = rawSecret && rawSecret.length >= 32
@@ -1462,6 +1464,7 @@ const aiQuizInput = z.object({
   assessmentStandard: z.enum(['Basic', 'Advanced']).optional(),
   totalMarks: z.number().int().min(1).max(200).optional(),
   durationMinutes: z.number().int().min(5).max(300).optional(),
+  purpose: z.enum(['quiz', 'worksheet']).optional().default('quiz'),
 });
 
 const aiTeachingAssistantInput = z.object({
@@ -2061,9 +2064,129 @@ function extractQuestionsFromObject(obj: any): any[] {
   return [];
 }
 
+function resolveAnswerIndex(rawAnswer: any, optionTexts: string[]): number {
+  const ansStr = typeof rawAnswer === 'string' || typeof rawAnswer === 'number' ? String(rawAnswer).trim() : '';
+  if (!ansStr) return 0;
+
+  const cleanedAns = cleanOptionText(ansStr).toLowerCase();
+  if (cleanedAns) {
+    const exactIdx = optionTexts.findIndex((t) => cleanOptionText(t).toLowerCase() === cleanedAns || t.trim().toLowerCase() === ansStr.toLowerCase());
+    if (exactIdx >= 0) return exactIdx;
+  }
+
+  const upper = ansStr.toUpperCase();
+  const letterMatch = upper.match(/^(?:OPTION\s*)?\(?([A-H]|[1-8]|[क-घ])\)?(?:[.):\s-]|$)/i);
+  if (letterMatch) {
+    const token = letterMatch[1].toUpperCase();
+    const map: Record<string, number> = {
+      A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7,
+      '1': 0, '2': 1, '3': 2, '4': 3, '5': 4, '6': 5, '7': 6, '8': 7,
+      'क': 0, 'ख': 1, 'ग': 2, 'घ': 3,
+    };
+    const mapped = map[token];
+    if (typeof mapped === 'number' && mapped < optionTexts.length) return mapped;
+  }
+
+  return 0;
+}
+
+function buildInteractiveQuizOptions(
+  rawOptionsInput: any,
+  rawAnswer: any,
+  resolvedType: QuestionType,
+  isHindi: boolean
+): Array<{ text: string; isCorrect: boolean }> {
+  if (resolvedType === 'TRUE_FALSE') {
+    const ansStr = String(rawAnswer || '').trim().toLowerCase();
+    const isTrue = ansStr.includes('true') || ansStr.includes('सत्य') || ansStr === 't' || ansStr === 'a' || ansStr === '1';
+    return isHindi
+      ? [
+          { text: 'सत्य', isCorrect: isTrue },
+          { text: 'असत्य', isCorrect: !isTrue },
+        ]
+      : [
+          { text: 'True', isCorrect: isTrue },
+          { text: 'False', isCorrect: !isTrue },
+        ];
+  }
+
+  let rawList: any[] = [];
+  if (Array.isArray(rawOptionsInput)) {
+    rawList = rawOptionsInput;
+  } else if (rawOptionsInput && typeof rawOptionsInput === 'object') {
+    rawList = Object.values(rawOptionsInput);
+  }
+
+  const seen = new Set<string>();
+  const normalized: Array<{ text: string; isCorrect: boolean }> = [];
+  for (const opt of rawList) {
+    const rawText = typeof opt === 'string' || typeof opt === 'number' ? String(opt) : String(opt?.text ?? opt?.label ?? opt?.value ?? '');
+    const cleaned = cleanOptionText(rawText).slice(0, 300).trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push({
+      text: cleaned,
+      isCorrect: Boolean(typeof opt === 'object' && opt !== null && (opt.isCorrect ?? opt.correct)),
+    });
+    if (normalized.length >= 8) break;
+  }
+
+  // If AI omitted options (e.g. returned options: [] for FILL_BLANK/SOLVE), derive answer + distractors
+  if (normalized.length < 2) {
+    const rawAnsStr = typeof rawAnswer === 'string' || typeof rawAnswer === 'number'
+      ? cleanOptionText(String(rawAnswer)).slice(0, 300).trim()
+      : '';
+    const isJustChoiceLetter = /^[A-Da-d1-4क-घ]$/.test(rawAnsStr);
+    if (rawAnsStr && !isJustChoiceLetter && !seen.has(rawAnsStr.toLowerCase())) {
+      seen.add(rawAnsStr.toLowerCase());
+      normalized.unshift({ text: rawAnsStr, isCorrect: true });
+    }
+
+    const correctCandidate = normalized.find((o) => o.isCorrect)?.text || rawAnsStr;
+    const numericVal = Number(correctCandidate);
+    if (correctCandidate && Number.isFinite(numericVal) && String(numericVal) === correctCandidate.replace(/,/g, '')) {
+      const deltas = Number.isInteger(numericVal) ? [1, -1, 2, 5, -2] : [0.5, -0.5, 1, 2];
+      for (const delta of deltas) {
+        if (normalized.length >= 4) break;
+        const cand = String(Number((numericVal + delta).toFixed(2)));
+        if (!seen.has(cand.toLowerCase())) {
+          seen.add(cand.toLowerCase());
+          normalized.push({ text: cand, isCorrect: false });
+        }
+      }
+    }
+
+    const fallbackPool = isHindi
+      ? ['इनमें से कोई नहीं', 'उपर्युक्त सभी', 'निर्धारित नहीं किया जा सकता', 'वैकल्पिक मान']
+      : ['None of the above', 'All of the above', 'Cannot be determined', 'Alternative value'];
+
+    for (const fb of fallbackPool) {
+      if (normalized.length >= 4) break;
+      if (!seen.has(fb.toLowerCase())) {
+        seen.add(fb.toLowerCase());
+        normalized.push({ text: fb, isCorrect: false });
+      }
+    }
+  }
+
+  // Guarantee exactly one option is marked isCorrect
+  const explicitCorrectIdx = normalized.findIndex((o) => o.isCorrect);
+  const chosenIdx = explicitCorrectIdx >= 0
+    ? explicitCorrectIdx
+    : resolveAnswerIndex(rawAnswer, normalized.map((o) => o.text));
+
+  return normalized.map((o, idx) => ({
+    text: o.text,
+    isCorrect: idx === chosenIdx,
+  }));
+}
+
 function parseAIResponseJSON(rawText: string, data: z.infer<typeof aiQuizInput>) {
   try {
     const isHindi = isHindiSubject(data.subject);
+    const isWorksheet = data.purpose === 'worksheet';
     const parsed = robustParseJSON(rawText);
     if (!parsed) {
       console.error('parseAIResponseJSON: robustParseJSON returned null. Text preview (first 400 chars):', (rawText || '').slice(0, 400));
@@ -2077,9 +2200,11 @@ function parseAIResponseJSON(rawText: string, data: z.infer<typeof aiQuizInput>)
     }
 
     let questions = rawQuestions.map((q: any, idx: number) => {
-      const promptText = q.question || q.prompt || q.text || '';
+      const rawPrompt = String(q.question || q.prompt || q.text || '').trim();
+      const promptText = isWorksheet
+        ? rawPrompt
+        : (rawPrompt || `Question ${idx + 1}`).slice(0, 1000).trim();
       const rawOptions = Array.isArray(q.options) ? q.options : [];
-      let correctIdx = 0;
 
       const rawType = String(q.questionType || q.type || '').toUpperCase();
       let resolvedType: QuestionType = 'MCQ';
@@ -2087,6 +2212,18 @@ function parseAIResponseJSON(rawText: string, data: z.infer<typeof aiQuizInput>)
         resolvedType = 'TRUE_FALSE';
       } else if (rawType.includes('BLANK') || rawType.includes('FIB') || promptText.includes('_______') || promptText.includes('_____')) {
         resolvedType = 'FILL_BLANK';
+      } else if (!isWorksheet) {
+        if (rawType === 'SOLVE' || rawType.includes('SOLV') || rawType.includes('PROBLEM')) {
+          resolvedType = 'SOLVE';
+        } else if (rawType === 'VSA' || rawType === 'SA' || rawType === 'LA' || rawType.includes('SHORT') || rawType.includes('LONG') || rawType.includes('CASE') || rawType.includes('SOURCE')) {
+          resolvedType = rawOptions.length >= 2 ? 'MCQ' : 'SOLVE';
+        } else if (data.questionType === 'SOLVE' && rawOptions.length >= 2) {
+          resolvedType = 'SOLVE';
+        } else if (data.questionType === 'FILL_BLANK') {
+          resolvedType = 'FILL_BLANK';
+        } else {
+          resolvedType = 'MCQ';
+        }
       } else if (rawType.includes('CASE') || rawType.includes('SOURCE')) {
         resolvedType = 'CASE_STUDY';
       } else if (rawType === 'LA' || rawType.includes('LONG')) {
@@ -2098,13 +2235,13 @@ function parseAIResponseJSON(rawText: string, data: z.infer<typeof aiQuizInput>)
       }
 
       let options: any[] = [];
-      if (resolvedType === 'MCQ') {
-        if (typeof q.answer === 'string') {
-          const letter = q.answer.trim().toUpperCase();
-          if (letter === 'B' || letter === '2' || letter === 'ख' || letter.startsWith('B') || letter.includes('ख')) correctIdx = 1;
-          else if (letter === 'C' || letter === '3' || letter === 'ग' || letter.startsWith('C') || letter.includes('ग')) correctIdx = 2;
-          else if (letter === 'D' || letter === '4' || letter === 'घ' || letter.startsWith('D') || letter.includes('घ')) correctIdx = 3;
-        }
+      if (!isWorksheet) {
+        options = buildInteractiveQuizOptions(q.options, q.answer, resolvedType, isHindi);
+      } else if (resolvedType === 'MCQ') {
+        const cleanedOptTexts = rawOptions.slice(0, 4).map((opt: any) =>
+          typeof opt === 'string' ? cleanOptionText(opt) : cleanOptionText(opt?.text ?? String(opt ?? ''))
+        );
+        const correctIdx = resolveAnswerIndex(q.answer, cleanedOptTexts);
 
         options = rawOptions.slice(0, 4).map((opt: any, optIdx: number) => {
           if (typeof opt === 'string') {
@@ -2127,18 +2264,21 @@ function parseAIResponseJSON(rawText: string, data: z.infer<typeof aiQuizInput>)
           { text: 'False', isCorrect: !isTrue }
         ];
       } else {
-        // Non-MCQ: FILL_BLANK, SHORT_ANSWER, LONG_ANSWER, CASE_STUDY: options must be EMPTY!
+        // Non-MCQ printable worksheet question: FILL_BLANK, SHORT_ANSWER, LONG_ANSWER, CASE_STUDY: options must be EMPTY!
         options = [];
       }
 
       // Assign marks if missing
-      let parsedMarks = typeof q.marks === 'number' && q.marks > 0 ? q.marks : 1;
+      let parsedMarks = typeof q.marks === 'number' && q.marks > 0 ? Math.round(q.marks) : 1;
       if (!q.marks) {
         if (resolvedType === 'LONG_ANSWER') parsedMarks = 5;
         else if (resolvedType === 'CASE_STUDY') parsedMarks = 4;
         else if (resolvedType === 'SHORT_ANSWER') parsedMarks = 3;
         else if (rawType === 'VSA') parsedMarks = 2;
         else parsedMarks = 1;
+      }
+      if (!isWorksheet) {
+        parsedMarks = Math.min(100, Math.max(1, parsedMarks));
       }
 
       // Assign section if missing or vague
@@ -2186,7 +2326,10 @@ function parseAIResponseJSON(rawText: string, data: z.infer<typeof aiQuizInput>)
     }
     while (questions.length < data.questionCount) {
       const src = questions[questions.length % questions.length];
-      questions.push({ ...src } as any);
+      questions.push({
+        ...src,
+        options: Array.isArray(src.options) ? src.options.map((o: any) => ({ ...o })) : [],
+      } as any);
     }
 
     // 2. Sort questions strictly by examination section: Section A -> Section B -> Section C -> Section D -> Section E
@@ -2269,8 +2412,11 @@ function parseAIResponseJSON(rawText: string, data: z.infer<typeof aiQuizInput>)
       summary: `Assessment blueprint prepared following NCERT-PARAKH 2025 guidelines for ${data.grade} ${data.subject}.`,
     };
 
+    const rawTitle = String(parsed.title || fallbackTitle).trim();
+    const finalTitle = isWorksheet ? rawTitle : rawTitle.slice(0, 120).trim();
+
     return {
-      title: parsed.title || fallbackTitle,
+      title: finalTitle || fallbackTitle.slice(0, 120),
       blueprint,
       answerKey: parsed.answerKey || null,
       qualityReport: parsed.qualityReport || null,
@@ -2470,9 +2616,28 @@ ${gradeProgressionGuide}
 ### 5. SUBJECT-SPECIFIC ASSESSMENT REQUIREMENTS (${data.subject})
 ${subjectWeightageGuide}
 
-### 6. QUESTION TYPES, MULTI-SECTION EXAMINATION STRUCTURE & TOTAL MARKS ALLOCATION
-${data.mode === 'LIVE'
-  ? `• Live Classroom Mode: Generate questions as single-correct Multiple Choice Questions (MCQs) with 4 options each (A, B, C, D), suitable for live interactive screen response.`
+### 6. QUESTION TYPES, STRUCTURE & MARKS ALLOCATION
+${data.purpose !== 'worksheet'
+  ? `• INTERACTIVE QUIZ MODE (${data.mode === 'LIVE' ? 'Live Classroom' : 'Timed Practice / Self-Paced'}):
+USER MANDATE FOR THIS INTERACTIVE QUIZ:
+- Total Number of Questions: EXACTLY ${data.questionCount} questions in the "questions" array.
+- Requested Question Format: ${data.questionType || 'ALL'}.
+- CRITICAL MANDATORY RULE: EVERY question MUST be an interactive multiple-choice-selectable question with a NON-EMPTY "options" array!
+  • For "MCQ": 4 distinct plausible options [A, B, C, D] with exactly one correct option.
+  • For "FILL_BLANK": Prompt MUST contain a blank "_______", AND the "options" array MUST contain 4 distinct options [A, B, C, D] from which the student selects the missing word/term/value! NEVER return "options": [].
+  • For "TRUE_FALSE": The "options" array MUST contain exactly 2 options: ["True", "False"] (or ["सत्य", "असत्य"] for Hindi).
+  • For "SOLVE": Numerical or problem-solving question, AND the "options" array MUST contain 4 distinct options [A, B, C, D] with exactly one correct computed answer! NEVER return "options": [].
+${data.questionType === 'MCQ'
+  ? '- Generate ALL questions strictly as "MCQ" with 4 options.'
+  : data.questionType === 'TRUE_FALSE'
+    ? '- Generate ALL questions strictly as "TRUE_FALSE" with 2 options.'
+    : data.questionType === 'FILL_BLANK'
+      ? '- Generate ALL questions strictly as "FILL_BLANK" (with _______ in the prompt) AND 4 options each.'
+      : data.questionType === 'SOLVE'
+        ? '- Generate ALL questions strictly as "SOLVE" problem-solving questions AND 4 options each.'
+        : '- When "ALL" is selected, include a balanced mix of "MCQ", "FILL_BLANK", "TRUE_FALSE", and "SOLVE" — and ensure EVERY single question has its selectable "options" array (4 options for MCQ/FILL_BLANK/SOLVE, 2 options for TRUE_FALSE).'}
+- DO NOT generate open-ended VSA, SA, LA, or Case Study questions with empty "options": [].
+- In options, provide ONLY the clean option text without redundant prefix letters (e.g. write "Skull", NOT "B. Skull" or "(B) Skull").`
   : `• ACTUAL COMPLETE EXAMINATION PAPER STRUCTURE (MANDATORY DIVERSITY & STRICT MARKS ALLOCATION):
 USER MANDATE FOR THIS PAPER:
 - Total Number of Questions: EXACTLY ${data.questionCount} questions in the "questions" array.
@@ -2520,9 +2685,11 @@ DO NOT cycle or interleave sections (NEVER generate A, then B, then C, then D, t
 In MCQ options, provide ONLY the clean option text without redundant prefix letters (e.g. write "Skull", NOT "B. Skull" or "(B) Skull").`
 }
 
-### 7. MULTIPLE CHOICE DISTRACTOR DESIGN (FOR MCQS ONLY)
-• For questions that are MCQs, provide 4 plausible options: A, B, C, D. Exactly ONE option must be correct. Distractors must bust common misconceptions.
-• For Fill in the Blanks, VSA, SA, LA, and Case Study questions: "options" MUST BE AN EMPTY ARRAY []. Do NOT invent artificial options for non-MCQ questions.
+### 7. MULTIPLE CHOICE & INTERACTIVE DISTRACTOR DESIGN
+• For MCQs${data.purpose !== 'worksheet' ? ', Fill in the Blanks, and Solve questions' : ''}, provide 4 plausible options: A, B, C, D. Exactly ONE option must be correct. Distractors must bust common misconceptions.
+${data.purpose === 'worksheet'
+  ? '• For printable Fill in the Blanks, VSA, SA, LA, and Case Study questions: "options" MUST BE AN EMPTY ARRAY []. Do NOT invent artificial options for non-MCQ questions.'
+  : '• EVERY interactive quiz question MUST have at least 2 options (4 for MCQ/FILL_BLANK/SOLVE, 2 for TRUE_FALSE). NEVER leave "options" empty ([]).'}
 
 ### 8. TWO-STAGE GENERATION MANDATE:
 **STAGE 1 — ASSESSMENT BLUEPRINT (PREPARED FIRST):**
@@ -2542,121 +2709,103 @@ Before generating any questions, you MUST internally construct and output a comp
 `;
 }
 
-function buildUploadedContentPrompt(data: z.infer<typeof aiQuizInput>) {
-  const isStrict = Boolean(data.strictSourceContent);
-  const fileCount = data.uploadedFiles?.length || 0;
-  const isHindi = isHindiSubject(data.subject);
-  const parakhFramework = buildPARAKHAssessmentFramework(data);
-  const targetTotalMarks = data.totalMarks || (data.questionCount * (data.difficulty === 'Hard' ? 2 : 1));
-  const targetDuration = data.durationMinutes || (data.questionCount <= 5 ? 15 : data.questionCount <= 10 ? 30 : data.questionCount <= 20 ? 45 : 60);
-
-  let textDocs = '';
-  if (data.uploadedFiles) {
-    for (const file of data.uploadedFiles) {
-      if (file.type.startsWith('text/') || file.name.endsWith('.txt') || file.name.endsWith('.md')) {
-        try {
-          let text = file.data;
-          if (text.includes(';base64,')) {
-            text = Buffer.from(text.split(';base64,')[1], 'base64').toString('utf-8');
-          } else if (!text.startsWith('data:')) {
-            const dec = Buffer.from(text, 'base64').toString('utf-8');
-            if (/[\x20-\x7E\r\n\t]{10,}/.test(dec)) text = dec;
-          }
-          textDocs += `\n\n--- [ATTACHED TEXT DOCUMENT: "${file.name}"] ---\n${text.slice(0, 25000)}\n--- [END OF "${file.name}"] ---\n`;
-        } catch {
-          // ignore
-        }
-      }
+function buildSampleQuestionsExample(data: z.infer<typeof aiQuizInput>, isHindi: boolean): string {
+  if (data.purpose !== 'worksheet') {
+    return `[
+    {
+      "id": "Q1",
+      "questionNumber": 1,
+      "section": "${isHindi ? 'खंड क - वस्तुनिष्ठ प्रश्न' : 'Section A - Objective Type'}",
+      "learningObjective": "Specific learning outcome tested...",
+      "competency": "Specific competency assessed...",
+      "assessmentAbility": "Awareness",
+      "difficulty": "Easy",
+      "questionType": "MCQ",
+      "marks": 1,
+      "estimatedTimeMinutes": 1,
+      "question": "${isHindi ? 'निम्नलिखित में से कौन-सा कथन सत्य है?' : 'Which of the following is correct?'}",
+      "options": [
+        "${isHindi ? 'विकल्प (क)' : 'Option A'}",
+        "${isHindi ? 'विकल्प (ख)' : 'Option B'}",
+        "${isHindi ? 'विकल्प (ग)' : 'Option C'}",
+        "${isHindi ? 'विकल्प (घ)' : 'Option D'}"
+      ],
+      "answer": "A",
+      "explanation": "Detailed explanation...",
+      "hint": "Pedagogical hint...",
+      "markingScheme": "1 mark for correct option"
+    },
+    {
+      "id": "Q2",
+      "questionNumber": 2,
+      "section": "${isHindi ? 'खंड क - वस्तुनिष्ठ प्रश्न' : 'Section A - Objective Type'}",
+      "learningObjective": "Recall and exact identification...",
+      "competency": "Factual and conceptual precision...",
+      "assessmentAbility": "Awareness",
+      "difficulty": "Easy",
+      "questionType": "FILL_BLANK",
+      "marks": 1,
+      "estimatedTimeMinutes": 1,
+      "question": "${isHindi ? 'रिक्त स्थान की पूर्ति कीजिए: जल का रासायनिक सूत्र _______ है।' : 'Fill in the blank: The SI unit of force is _______.'}",
+      "options": [
+        "${isHindi ? 'H2O' : 'Newton (N)'}",
+        "${isHindi ? 'CO2' : 'Joule (J)'}",
+        "${isHindi ? 'NaCl' : 'Watt (W)'}",
+        "${isHindi ? 'O2' : 'Pascal (Pa)'}"
+      ],
+      "answer": "A",
+      "explanation": "Explanation of the term...",
+      "hint": "Clue for student...",
+      "markingScheme": "1 mark for correct option"
+    },
+    {
+      "id": "Q3",
+      "questionNumber": 3,
+      "section": "${isHindi ? 'खंड क - वस्तुनिष्ठ प्रश्न' : 'Section A - Objective Type'}",
+      "learningObjective": "Evaluating validity...",
+      "competency": "Critical conceptual judgment...",
+      "assessmentAbility": "Sensitivity",
+      "difficulty": "Medium",
+      "questionType": "TRUE_FALSE",
+      "marks": 1,
+      "estimatedTimeMinutes": 1,
+      "question": "${isHindi ? 'सत्य अथवा असत्य बताइए: घर्षण बल गति की दिशा में कार्य करता है।' : 'State True or False: Friction always acts in the direction of motion.'}",
+      "options": [
+        "${isHindi ? 'सत्य' : 'True'}",
+        "${isHindi ? 'असत्य' : 'False'}"
+      ],
+      "answer": "${isHindi ? 'असत्य' : 'False'}",
+      "explanation": "Friction opposes motion...",
+      "hint": "Think of opposing forces...",
+      "markingScheme": "1 mark for correct judgment"
+    },
+    {
+      "id": "Q4",
+      "questionNumber": 4,
+      "section": "${isHindi ? 'खंड क - समस्या समाधान' : 'Section A - Problem Solving'}",
+      "learningObjective": "Analytical problem solving...",
+      "competency": "Application and numerical reasoning...",
+      "assessmentAbility": "Creativity",
+      "difficulty": "Medium",
+      "questionType": "SOLVE",
+      "marks": 2,
+      "estimatedTimeMinutes": 2,
+      "question": "${isHindi ? 'हल कीजिए: यदि एक आयत की लंबाई 12 सेमी और चौड़ाई 5 सेमी है, तो उसका क्षेत्रफल क्या होगा?' : 'Solve: If the length of a rectangle is 12 cm and breadth is 5 cm, what is its area?'}",
+      "options": [
+        "60 cm²",
+        "34 cm²",
+        "17 cm²",
+        "120 cm²"
+      ],
+      "answer": "A",
+      "explanation": "Area = length × breadth = 12 × 5 = 60 cm².",
+      "hint": "Multiply length and breadth.",
+      "markingScheme": "2 marks for correct calculation"
     }
+  ]`;
   }
 
-  return `# CRITICAL ASSESSMENT MISSION: PARAKH 2025 QUESTION PAPER GENERATION FROM UPLOADED MATERIAL
-
-You are an expert curriculum designer, CBSE master teacher, and senior question paper author strictly aligned with the Ministry of Education & NCERT-PARAKH 2025 Assessment Guidelines.
-You have been provided with ${fileCount} attached file(s) (scanned textbook pages, chapter photographs, sample papers, or lesson notes).
-
-${parakhFramework}
-
-${isHindi ? `
-======================================================================
-# MANDATORY LANGUAGE REQUIREMENT: PURE HINDI (देवनागरी लिपि)
-======================================================================
-CRITICAL RULES FOR HINDI SUBJECT (MANDATORY & STRICT):
-1. The subject being assessed is HINDI (हिन्दी).
-2. The ENTIRE output — including the quiz title, ALL question prompts, ALL options, ALL explanations, hints, and marking schemes — MUST BE WRITTEN EXCLUSIVELY IN PURE HINDI IN DEVANAGARI SCRIPT (देवनागरी लिपि).
-3. HINGLISH INPUT TRANSLATION: If the teacher entered the topic, subtopics, or instructions in Hinglish (e.g. "Karak aur uske bhed", "Sandhi vichhed", "Surdas ke Pad"), convert these inputs into their authentic Devanagari Hindi terminology and formulate all questions entirely in Devanagari Hindi.
-4. STRICT PROHIBITION: NO English words, NO Romanized/Hinglish text, and NO mixed scripts.
-5. All grammatical terminology, rules, definitions, and literary references must strictly follow CBSE/NCERT Hindi standards.
-======================================================================
-` : ''}
-
----
-
-## SOURCE MATERIAL INVENTORY & COMPREHENSIVE TOPIC COVERAGE
-The attached files are your PRIMARY SOURCE OF KNOWLEDGE. You must:
-1. **Examine every attached image, scan, and page systematically**: Carefully read all headings, definitions, diagrams, charts, worked examples, and footnotes visible across ALL attached files.
-2. **Comprehensive Topic Coverage (NO TOPIC OMITTED)**: Identify every distinct concept, topic, and sub-topic across the uploaded material. Distribute the ${data.questionCount} questions proportionally across ALL topics present. Do NOT concentrate all questions on just one page or opening paragraph.
-3. **Strict Content Boundary**:
-   ${isStrict
-      ? '• STRICT MODE IS ACTIVE: All questions, correct answers, and options MUST be grounded exclusively in the concepts, laws, terms, and phenomena present in the uploaded material. DO NOT introduce topics from unattached chapters or external unmentioned syllabi.'
-      : '• REFERENCE MODE: Use the uploaded pages as the central anchor of truth, while leveraging curriculum context to create polished, age-appropriate questions for Grade ' + data.grade + '.'
-    }
-
----
-
-## TRANSFORM HOW QUESTIONS ARE ASKED (DO NOT MERELY COPY THE FORMAT)
-CRITICAL INSTRUCTION: Do NOT simply duplicate or rephrase rote back-of-the-chapter exercise questions!
-Instead, transform topics from the uploaded pages into FRESH, NOVEL, AND COMPETENCY-BASED questions:
-1. Reframe abstract concepts into real-world scenarios or classroom experiments described in the text.
-2. Test cause-and-effect and the "Why" and "How" behind processes.
-3. Require comparative and analytical thinking between related concepts.
-4. Use diagnostic distractors busting authentic student misconceptions.
-
----
-
-## ASSESSMENT SPECIFICATIONS
-- Subject: ${data.subject}
-- Target Grade: ${data.grade}
-- Topic: ${data.topic}${data.subtopics ? ` (Subtopics: ${data.subtopics})` : ''}
-- Total Questions: ${data.questionCount}
-- Difficulty Level: ${data.difficulty}
-- Assessment Standard: ${data.assessmentStandard || 'Basic'}
-- Language: ${isHindi ? 'HINDI ONLY (देवनागरी लिपि - Pure Devanagari Hindi)' : 'ENGLISH'}
-- Target Question Type: ${data.questionType || 'ALL'}
-- Teacher Instructions: ${data.details || 'None specified'}
-${textDocs}
-
----
-
-## OUTPUT FORMAT (STRICT RAW JSON ONLY)
-Respond ONLY with a valid raw JSON object matching the exact schema below. The root object MUST contain the "questions" array directly at top-level. Do not wrap in markdown code blocks or add introductory/concluding text:
-{
-  "title": "${isHindi ? `हिन्दी: ${data.topic} (कक्षा ${data.grade} - PARAKH 2025)` : `${data.subject}: ${data.topic} (${data.grade} - NCERT-PARAKH 2025)`}",
-  "blueprint": {
-    "grade": "${data.grade}",
-    "subject": "${data.subject}",
-    "assessmentStandard": "${data.assessmentStandard === 'Advanced' ? 'Standard 2: Advanced Assessment' : 'Standard 1: Basic and Proficient Assessment'}",
-    "totalMarks": ${targetTotalMarks},
-    "durationMinutes": ${targetDuration},
-    "chapters": [
-      { "name": "${data.topic}", "marks": ${targetTotalMarks}, "percentage": 100 }
-    ],
-    "abilityDistribution": {
-      "awareness": { "marks": ${Math.round(targetTotalMarks * (data.assessmentStandard === 'Advanced' ? 0.25 : 0.50))}, "targetPercentage": ${data.assessmentStandard === 'Advanced' ? 25 : 50}, "actualPercentage": ${data.assessmentStandard === 'Advanced' ? 25 : 50} },
-      "sensitivity": { "marks": ${Math.round(targetTotalMarks * 0.25)}, "targetPercentage": 25, "actualPercentage": 25 },
-      "creativity": { "marks": ${Math.round(targetTotalMarks * (data.assessmentStandard === 'Advanced' ? 0.50 : 0.25))}, "targetPercentage": ${data.assessmentStandard === 'Advanced' ? 50 : 25}, "actualPercentage": ${data.assessmentStandard === 'Advanced' ? 50 : 25} }
-    },
-    "difficultyDistribution": {
-      "easy": { "marks": ${Math.round(targetTotalMarks * 0.25)}, "targetPercentage": 25, "actualPercentage": 25 },
-      "medium": { "marks": ${Math.round(targetTotalMarks * (data.assessmentStandard === 'Advanced' ? 0.25 : 0.50))}, "targetPercentage": ${data.assessmentStandard === 'Advanced' ? 25 : 50}, "actualPercentage": ${data.assessmentStandard === 'Advanced' ? 25 : 50} },
-      "difficult": { "marks": ${Math.round(targetTotalMarks * (data.assessmentStandard === 'Advanced' ? 0.50 : 0.25))}, "targetPercentage": ${data.assessmentStandard === 'Advanced' ? 50 : 25}, "actualPercentage": ${data.assessmentStandard === 'Advanced' ? 50 : 25} }
-    },
-    "questionTypeDistribution": {
-      "objective": { "count": ${data.questionCount}, "marks": ${targetTotalMarks} }
-    },
-    "summary": "Assessment blueprint prepared strictly following NCERT-PARAKH 2025 guidelines from uploaded material."
-  },
-  "questions": [
+  return `[
     {
       "id": "Q1",
       "questionNumber": 1,
@@ -2791,7 +2940,124 @@ Respond ONLY with a valid raw JSON object matching the exact schema below. The r
       "hint": "Refer to the case data given in the prompt...",
       "markingScheme": "1 mark for (i), 1.5 marks for (ii), 1.5 marks for (iii)"
     }
-  ],
+  ]`;
+}
+
+function buildUploadedContentPrompt(data: z.infer<typeof aiQuizInput>) {
+  const isStrict = Boolean(data.strictSourceContent);
+  const fileCount = data.uploadedFiles?.length || 0;
+  const isHindi = isHindiSubject(data.subject);
+  const parakhFramework = buildPARAKHAssessmentFramework(data);
+  const targetTotalMarks = data.totalMarks || (data.questionCount * (data.difficulty === 'Hard' ? 2 : 1));
+  const targetDuration = data.durationMinutes || (data.questionCount <= 5 ? 15 : data.questionCount <= 10 ? 30 : data.questionCount <= 20 ? 45 : 60);
+
+  let textDocs = '';
+  if (data.uploadedFiles) {
+    for (const file of data.uploadedFiles) {
+      if (file.type.startsWith('text/') || file.name.endsWith('.txt') || file.name.endsWith('.md')) {
+        try {
+          let text = file.data;
+          if (text.includes(';base64,')) {
+            text = Buffer.from(text.split(';base64,')[1], 'base64').toString('utf-8');
+          } else if (!text.startsWith('data:')) {
+            const dec = Buffer.from(text, 'base64').toString('utf-8');
+            if (/[\x20-\x7E\r\n\t]{10,}/.test(dec)) text = dec;
+          }
+          textDocs += `\n\n--- [ATTACHED TEXT DOCUMENT: "${file.name}"] ---\n${text.slice(0, 25000)}\n--- [END OF "${file.name}"] ---\n`;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return `# CRITICAL ASSESSMENT MISSION: PARAKH 2025 QUESTION PAPER GENERATION FROM UPLOADED MATERIAL
+
+You are an expert curriculum designer, CBSE master teacher, and senior question paper author strictly aligned with the Ministry of Education & NCERT-PARAKH 2025 Assessment Guidelines.
+You have been provided with ${fileCount} attached file(s) (scanned textbook pages, chapter photographs, sample papers, or lesson notes).
+
+${parakhFramework}
+
+${isHindi ? `
+======================================================================
+# MANDATORY LANGUAGE REQUIREMENT: PURE HINDI (देवनागरी लिपि)
+======================================================================
+CRITICAL RULES FOR HINDI SUBJECT (MANDATORY & STRICT):
+1. The subject being assessed is HINDI (हिन्दी).
+2. The ENTIRE output — including the quiz title, ALL question prompts, ALL options, ALL explanations, hints, and marking schemes — MUST BE WRITTEN EXCLUSIVELY IN PURE HINDI IN DEVANAGARI SCRIPT (देवनागरी लिपि).
+3. HINGLISH INPUT TRANSLATION: If the teacher entered the topic, subtopics, or instructions in Hinglish (e.g. "Karak aur uske bhed", "Sandhi vichhed", "Surdas ke Pad"), convert these inputs into their authentic Devanagari Hindi terminology and formulate all questions entirely in Devanagari Hindi.
+4. STRICT PROHIBITION: NO English words, NO Romanized/Hinglish text, and NO mixed scripts.
+5. All grammatical terminology, rules, definitions, and literary references must strictly follow CBSE/NCERT Hindi standards.
+======================================================================
+` : ''}
+
+---
+
+## SOURCE MATERIAL INVENTORY & COMPREHENSIVE TOPIC COVERAGE
+The attached files are your PRIMARY SOURCE OF KNOWLEDGE. You must:
+1. **Examine every attached image, scan, and page systematically**: Carefully read all headings, definitions, diagrams, charts, worked examples, and footnotes visible across ALL attached files.
+2. **Comprehensive Topic Coverage (NO TOPIC OMITTED)**: Identify every distinct concept, topic, and sub-topic across the uploaded material. Distribute the ${data.questionCount} questions proportionally across ALL topics present. Do NOT concentrate all questions on just one page or opening paragraph.
+3. **Strict Content Boundary**:
+   ${isStrict
+      ? '• STRICT MODE IS ACTIVE: All questions, correct answers, and options MUST be grounded exclusively in the concepts, laws, terms, and phenomena present in the uploaded material. DO NOT introduce topics from unattached chapters or external unmentioned syllabi.'
+      : '• REFERENCE MODE: Use the uploaded pages as the central anchor of truth, while leveraging curriculum context to create polished, age-appropriate questions for Grade ' + data.grade + '.'
+    }
+
+---
+
+## TRANSFORM HOW QUESTIONS ARE ASKED (DO NOT MERELY COPY THE FORMAT)
+CRITICAL INSTRUCTION: Do NOT simply duplicate or rephrase rote back-of-the-chapter exercise questions!
+Instead, transform topics from the uploaded pages into FRESH, NOVEL, AND COMPETENCY-BASED questions:
+1. Reframe abstract concepts into real-world scenarios or classroom experiments described in the text.
+2. Test cause-and-effect and the "Why" and "How" behind processes.
+3. Require comparative and analytical thinking between related concepts.
+4. Use diagnostic distractors busting authentic student misconceptions.
+
+---
+
+## ASSESSMENT SPECIFICATIONS
+- Subject: ${data.subject}
+- Target Grade: ${data.grade}
+- Topic: ${data.topic}${data.subtopics ? ` (Subtopics: ${data.subtopics})` : ''}
+- Total Questions: ${data.questionCount}
+- Difficulty Level: ${data.difficulty}
+- Assessment Standard: ${data.assessmentStandard || 'Basic'}
+- Language: ${isHindi ? 'HINDI ONLY (देवनागरी लिपि - Pure Devanagari Hindi)' : 'ENGLISH'}
+- Target Question Type: ${data.questionType || 'ALL'}
+- Teacher Instructions: ${data.details || 'None specified'}
+${textDocs}
+
+---
+
+## OUTPUT FORMAT (STRICT RAW JSON ONLY)
+Respond ONLY with a valid raw JSON object matching the exact schema below. The root object MUST contain the "questions" array directly at top-level. Do not wrap in markdown code blocks or add introductory/concluding text:
+{
+  "title": "${isHindi ? `हिन्दी: ${data.topic} (कक्षा ${data.grade} - PARAKH 2025)` : `${data.subject}: ${data.topic} (${data.grade} - NCERT-PARAKH 2025)`}",
+  "blueprint": {
+    "grade": "${data.grade}",
+    "subject": "${data.subject}",
+    "assessmentStandard": "${data.assessmentStandard === 'Advanced' ? 'Standard 2: Advanced Assessment' : 'Standard 1: Basic and Proficient Assessment'}",
+    "totalMarks": ${targetTotalMarks},
+    "durationMinutes": ${targetDuration},
+    "chapters": [
+      { "name": "${data.topic}", "marks": ${targetTotalMarks}, "percentage": 100 }
+    ],
+    "abilityDistribution": {
+      "awareness": { "marks": ${Math.round(targetTotalMarks * (data.assessmentStandard === 'Advanced' ? 0.25 : 0.50))}, "targetPercentage": ${data.assessmentStandard === 'Advanced' ? 25 : 50}, "actualPercentage": ${data.assessmentStandard === 'Advanced' ? 25 : 50} },
+      "sensitivity": { "marks": ${Math.round(targetTotalMarks * 0.25)}, "targetPercentage": 25, "actualPercentage": 25 },
+      "creativity": { "marks": ${Math.round(targetTotalMarks * (data.assessmentStandard === 'Advanced' ? 0.50 : 0.25))}, "targetPercentage": ${data.assessmentStandard === 'Advanced' ? 50 : 25}, "actualPercentage": ${data.assessmentStandard === 'Advanced' ? 50 : 25} }
+    },
+    "difficultyDistribution": {
+      "easy": { "marks": ${Math.round(targetTotalMarks * 0.25)}, "targetPercentage": 25, "actualPercentage": 25 },
+      "medium": { "marks": ${Math.round(targetTotalMarks * (data.assessmentStandard === 'Advanced' ? 0.25 : 0.50))}, "targetPercentage": ${data.assessmentStandard === 'Advanced' ? 25 : 50}, "actualPercentage": ${data.assessmentStandard === 'Advanced' ? 25 : 50} },
+      "difficult": { "marks": ${Math.round(targetTotalMarks * (data.assessmentStandard === 'Advanced' ? 0.50 : 0.25))}, "targetPercentage": ${data.assessmentStandard === 'Advanced' ? 50 : 25}, "actualPercentage": ${data.assessmentStandard === 'Advanced' ? 50 : 25} }
+    },
+    "questionTypeDistribution": {
+      "objective": { "count": ${data.questionCount}, "marks": ${targetTotalMarks} }
+    },
+    "summary": "Assessment blueprint prepared strictly following NCERT-PARAKH 2025 guidelines from uploaded material."
+  },
+  "questions": ${buildSampleQuestionsExample(data, isHindi)},
   "answerKey": [
     {
       "questionNumber": 1,
@@ -2943,142 +3209,7 @@ Return ONLY a valid raw JSON object (no markdown formatting, no code block fence
     },
     "summary": "Assessment blueprint prepared strictly following NCERT-PARAKH 2025 guidelines."
   },
-  "questions": [
-    {
-      "id": "Q1",
-      "questionNumber": 1,
-      "section": "${isHindi ? 'खंड क - वस्तुनिष्ठ प्रश्न' : 'Section A - Objective Type'}",
-      "learningObjective": "Specific learning outcome tested...",
-      "competency": "Specific competency assessed...",
-      "assessmentAbility": "Awareness",
-      "difficulty": "Easy",
-      "questionType": "MCQ",
-      "marks": 1,
-      "estimatedTimeMinutes": 1,
-      "question": "${isHindi ? 'निम्नलिखित में से कौन-सा कथन सत्य है?' : 'Which of the following is correct?'}",
-      "options": [
-        "${isHindi ? 'विकल्प (क)' : 'Option A'}",
-        "${isHindi ? 'विकल्प (ख)' : 'Option B'}",
-        "${isHindi ? 'विकल्प (ग)' : 'Option C'}",
-        "${isHindi ? 'विकल्प (घ)' : 'Option D'}"
-      ],
-      "answer": "A",
-      "explanation": "Detailed explanation...",
-      "hint": "Pedagogical hint...",
-      "markingScheme": "1 mark for correct option"
-    },
-    {
-      "id": "Q2",
-      "questionNumber": 2,
-      "section": "${isHindi ? 'खंड क - वस्तुनिष्ठ प्रश्न' : 'Section A - Objective Type'}",
-      "learningObjective": "Recall and exact identification...",
-      "competency": "Factual and conceptual precision...",
-      "assessmentAbility": "Awareness",
-      "difficulty": "Easy",
-      "questionType": "FILL_IN_THE_BLANKS",
-      "marks": 1,
-      "estimatedTimeMinutes": 1,
-      "question": "${isHindi ? 'रिक्त स्थान की पूर्ति कीजिए: जल का रासायनिक सूत्र _______ है।' : 'Fill in the blank: The SI unit of force is _______.'}",
-      "options": [],
-      "answer": "${isHindi ? 'H2O' : 'Newton (N)'}",
-      "explanation": "Explanation of the term...",
-      "hint": "Clue for student...",
-      "markingScheme": "1 mark for correct term"
-    },
-    {
-      "id": "Q3",
-      "questionNumber": 3,
-      "section": "${isHindi ? 'खंड क - वस्तुनिष्ठ प्रश्न' : 'Section A - Objective Type'}",
-      "learningObjective": "Evaluating validity...",
-      "competency": "Critical conceptual judgment...",
-      "assessmentAbility": "Sensitivity",
-      "difficulty": "Medium",
-      "questionType": "TRUE_FALSE",
-      "marks": 1,
-      "estimatedTimeMinutes": 1,
-      "question": "${isHindi ? 'सत्य अथवा असत्य बताइए: घर्षण बल गति की दिशा में कार्य करता है।' : 'State True or False: Friction always acts in the direction of motion.'}",
-      "options": [
-        "${isHindi ? 'सत्य' : 'True'}",
-        "${isHindi ? 'असत्य' : 'False'}"
-      ],
-      "answer": "${isHindi ? 'असत्य' : 'False'}",
-      "explanation": "Friction opposes motion...",
-      "hint": "Think of opposing forces...",
-      "markingScheme": "1 mark for correct judgment"
-    },
-    {
-      "id": "Q4",
-      "questionNumber": 4,
-      "section": "${isHindi ? 'खंड ख - अति लघु उत्तरीय प्रश्न' : 'Section B - Very Short Answer'}",
-      "learningObjective": "Concise conceptual explanation...",
-      "competency": "Application of principles...",
-      "assessmentAbility": "Awareness",
-      "difficulty": "Medium",
-      "questionType": "VSA",
-      "marks": 2,
-      "estimatedTimeMinutes": 3,
-      "question": "${isHindi ? 'पादप कोशिका एवं जन्तु कोशिका में कोई दो मुख्य अंतर लिखिए।' : 'State two main differences between physical and chemical changes with examples.'}",
-      "options": [],
-      "answer": "Concise 2-point model answer...",
-      "explanation": "Detailed explanation...",
-      "hint": "Compare key characteristics...",
-      "markingScheme": "1 mark for each valid point"
-    },
-    {
-      "id": "Q5",
-      "questionNumber": 5,
-      "section": "${isHindi ? 'खंड ग - लघु उत्तरीय प्रश्न' : 'Section C - Short Answer'}",
-      "learningObjective": "Analytical derivation or multi-step reasoning...",
-      "competency": "Problem-solving and reasoning...",
-      "assessmentAbility": "Creativity",
-      "difficulty": "Medium",
-      "questionType": "SA",
-      "marks": 3,
-      "estimatedTimeMinutes": 5,
-      "question": "${isHindi ? 'कारण सहित समझाइए कि...' : 'Explain with working steps and formulas how...'}",
-      "options": [],
-      "answer": "Step-by-step solution / 3-point explanation...",
-      "explanation": "Detailed explanation...",
-      "hint": "Apply the core theorem/formula...",
-      "markingScheme": "1 mark for principle, 1 mark for substitution, 1 mark for answer"
-    },
-    {
-      "id": "Q6",
-      "questionNumber": 6,
-      "section": "${isHindi ? 'खंड घ - दीर्घ उत्तरीय प्रश्न' : 'Section D - Long Answer'}",
-      "learningObjective": "In-depth multi-concept synthesis...",
-      "competency": "Comprehensive problem-solving...",
-      "assessmentAbility": "Creativity",
-      "difficulty": "Difficult",
-      "questionType": "LA",
-      "marks": 5,
-      "estimatedTimeMinutes": 8,
-      "question": "${isHindi ? '(क) ... के नियम की व्याख्या कीजिए। (ख) दिए गए परिपथ/स्थिति में गणना कीजिए...' : '(a) State and prove... (b) A particle of mass... calculate...'}",
-      "options": [],
-      "answer": "Comprehensive multi-part solution with all steps...",
-      "explanation": "Detailed derivation and calculation...",
-      "hint": "Break into part (a) and part (b)...",
-      "markingScheme": "3 marks for part (a), 2 marks for part (b)"
-    },
-    {
-      "id": "Q7",
-      "questionNumber": 7,
-      "section": "${isHindi ? 'खंड ङ - केस-स्टडी आधारित प्रश्न' : 'Section E - Case Study'}",
-      "learningObjective": "Application to real-world context...",
-      "competency": "Case analysis and critical evaluation...",
-      "assessmentAbility": "Sensitivity",
-      "difficulty": "Difficult",
-      "questionType": "CASE_STUDY",
-      "marks": 4,
-      "estimatedTimeMinutes": 8,
-      "question": "${isHindi ? 'केस-स्टडी: एक गाँव में किसानों ने देखा कि... इस संदर्भ के आधार पर निम्नलिखित प्रश्नों के उत्तर दीजिए: (i)... (ii)... (iii)...' : 'Case Study: Read the passage below and answer the following questions: A laboratory technician tests... (i) What causes...? (ii) Calculate the...? (iii) What precaution should be taken?'}",
-      "options": [],
-      "answer": "(i) Answer to part i (1 mark). (ii) Answer to part ii (1.5 marks). (iii) Answer to part iii (1.5 marks).",
-      "explanation": "Detailed context analysis...",
-      "hint": "Refer to the case data given in the prompt...",
-      "markingScheme": "1 mark for (i), 1.5 marks for (ii), 1.5 marks for (iii)"
-    }
-  ],
+  "questions": ${buildSampleQuestionsExample(data, isHindi)},
   "answerKey": [
     {
       "questionNumber": 1,
@@ -3423,6 +3554,80 @@ async function generateAIQuiz(data: z.infer<typeof aiQuizInput>) {
     questions,
   };
 }
+
+/**
+ * Gaming Zone AI Question Generator bridge using the core AI Quiz module
+ */
+async function generateGameQuestionsViaAIQuizModule(params: {
+  subject: string;
+  grade: string;
+  topic: string;
+  count: number;
+  teacherId?: string;
+  apiKey?: string;
+}): Promise<AIGameQuestion[]> {
+  let apiKey = params.apiKey ? cleanApiKey(params.apiKey) : undefined;
+  if (!apiKey && params.teacherId) {
+    try {
+      const teacher = await db.teacher.findUnique({ where: { id: params.teacherId }, select: { apiKey: true } });
+      if (teacher?.apiKey) {
+        apiKey = cleanApiKey(teacher.apiKey);
+      }
+    } catch (_) {}
+  }
+  if (!apiKey && process.env.GEMINI_API_KEY) {
+    apiKey = cleanApiKey(process.env.GEMINI_API_KEY);
+  }
+  if (!apiKey && process.env.OPENAI_API_KEY) {
+    apiKey = cleanApiKey(process.env.OPENAI_API_KEY);
+  }
+
+  console.log(`[Gaming AI Bridge] Calling generateAIQuiz for Grade: ${params.grade}, Subject: ${params.subject}, Topic: "${params.topic}"...`);
+  const quizResult = await generateAIQuiz({
+    subject: params.subject || 'Mathematics',
+    grade: params.grade || 'Grade 6',
+    topic: params.topic,
+    difficulty: 'Moderate',
+    questionCount: Math.min(25, Math.max(5, params.count || 15)),
+    questionType: 'MCQ',
+    mode: 'LIVE',
+    purpose: 'quiz',
+    details: `Live classroom game race for Grade ${params.grade} ${params.subject}. Topic: "${params.topic}". Keep prompts concise (under 120 characters) and suitable for rapid gameplay sprints, with 4 distinct options and exactly 1 verified correct answer.`,
+    apiKey,
+  });
+
+  const parsedQuestions = (quizResult?.questions || []).map((q: any, idx: number) => {
+    const promptText = q.prompt || q.question || '';
+    const rawOptions = Array.isArray(q.options) ? q.options : [];
+    const options = rawOptions.slice(0, 4).map((o: any) => (typeof o === 'string' ? o : o.text || ''));
+    let correctText = '';
+    const correctObj = rawOptions.find((o: any) => o && o.isCorrect);
+    if (correctObj) {
+      correctText = typeof correctObj === 'string' ? correctObj : correctObj.text || '';
+    } else if (typeof q.answer === 'string') {
+      const letter = q.answer.trim().toUpperCase();
+      const lIdx = ['A', 'B', 'C', 'D'].indexOf(letter[0]);
+      if (lIdx >= 0 && options[lIdx]) correctText = options[lIdx];
+      else correctText = options[0] || q.answer;
+    } else {
+      correctText = options[0] || '';
+    }
+
+    return {
+      id: q.id || `ai_game_q_${idx + 1}`,
+      question: promptText,
+      options: options.length >= 2 ? options : ['Option A', 'Option B', 'Option C', 'Option D'],
+      answer: correctText,
+      topic: params.topic,
+    };
+  }).filter((q: any) => q.question && q.options.length >= 2 && q.answer);
+
+  console.log(`[Gaming AI Bridge] Generated ${parsedQuestions.length} questions for "${params.topic}"`);
+  return parsedQuestions;
+}
+
+// Register bridge with Gaming Arena
+setGamingArenaAIQuizGenerator(generateGameQuestionsViaAIQuizModule);
 
 app.post('/api/ai/generate-quiz', adminOnly, async (req: AuthRequest, res: Response) => {
   try {
@@ -4686,6 +4891,9 @@ app.post('/api/quizzes/:quizId/attempts/:attemptId/reset', adminOnly, async (req
     });
   } catch (error) { errorResponse(res, error); }
 });
+
+// Stage 1: Educational Gaming Arena API (Grades 6–10 Foundation & Live Classroom Sessions)
+app.use('/api/gaming', authenticate(['student', 'teacher', 'admin', 'superadmin']), gamingArenaRouter);
 
 app.get('/api/student/quizzes', studentOnly, async (req: AuthRequest, res: Response) => {
   const studentId = req.session!.id;
@@ -6667,6 +6875,7 @@ app.post('/api/worksheets/ai-generate', adminOnly, async (req: AuthRequest, res:
 
     const generated = await generateAIQuiz({
       mode: 'SELF_PACED',
+      purpose: 'worksheet',
       subject: data.subject,
       grade: data.grade,
       topic: data.topic,

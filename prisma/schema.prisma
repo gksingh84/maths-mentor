@@ -76,6 +76,8 @@ model Student {
   fees                 StudentFee[]
   scoreRecords         StudentScoreRecord[]
   liveAttendances      LiveClassAttendance[]
+  gameProfile          StudentGameProfile?
+  gameProgress         StudentGameProgress[]
 }
 
 model Quiz {
@@ -412,4 +414,75 @@ model WhiteboardSavedImage {
 
   @@index([teacherId])
   @@index([createdAt])
+}
+
+// ============================================================================
+// STAGE 1 — EDUCATIONAL GAMING ARENA FOUNDATION
+// Isolated, additive models for Grades 6–10 educational games
+// ============================================================================
+
+model Game {
+  id                String                @id
+  slug              String                @unique
+  name              String
+  shortDescription  String
+  description       String?               @db.Text
+  coverImage        String?
+  supportedGrades   String                @default("[\"Grade 6\",\"Grade 7\",\"Grade 8\",\"Grade 9\",\"Grade 10\"]")
+  subjects          String                @default("[\"Mathematics\"]")
+  minPlayers        Int                   @default(1)
+  maxPlayers        Int                   @default(2)
+  gameType          String                @default("RACING")
+  renderingMode     String                @default("2D")
+  status            String                @default("COMING_SOON") // "AVAILABLE", "COMING_SOON", "LOCKED"
+  developmentStatus String                @default("PLANNED")     // "RELEASED", "BETA", "IN_DEVELOPMENT", "PLANNED"
+  isPriority        Boolean               @default(false)
+  version           String                @default("1.0.0")
+  launchRoute       String                @default("/gaming/play")
+  displayOrder      Int                   @default(0)
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  progressRecords   StudentGameProgress[]
+
+  @@index([status])
+  @@index([isPriority])
+  @@index([displayOrder])
+}
+
+model StudentGameProfile {
+  id            String   @id @default(cuid())
+  studentId     String   @unique
+  totalXp       Int      @default(0)
+  coins         Int      @default(100)
+  level         Int      @default(1)
+  matchesPlayed Int      @default(0)
+  matchesWon    Int      @default(0)
+  currentStreak Int      @default(0)
+  highestStreak Int      @default(0)
+  badges        String   @default("[]") // JSON string of earned badge IDs
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  student       Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId])
+}
+
+model StudentGameProgress {
+  id           String   @id @default(cuid())
+  studentId    String
+  gameId       String
+  highScore    Int      @default(0)
+  levelReached Int      @default(1)
+  timesPlayed  Int      @default(0)
+  lastPlayedAt DateTime @default(now())
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  student      Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  game         Game     @relation(fields: [gameId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, gameId])
+  @@index([studentId])
+  @@index([gameId])
 }

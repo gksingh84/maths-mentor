@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { io, type Socket } from 'socket.io-client';
-import { AppWindow, Archive, Layers, ArrowLeft, ArrowRight, Award, BarChart3, Bell, BookOpen, BookOpenCheck, Calculator, Calendar, CalendarCheck, Camera, Check, CheckCircle2, CheckCheck, CheckSquare, ChevronDown, ChevronUp, CircleHelp, Clock3, Copy, CreditCard, Download, ExternalLink, Eye, FileSpreadsheet, FileText, Filter, Hand, KeyRound, ListChecks, Lock, LogOut, Mail, Maximize2, MessageCircle, Minimize2, PanelLeftClose, PanelLeftOpen, Paperclip, Pause, Pencil, PenTool, Phone, Play, Plus, Printer, Radio, RefreshCw, RotateCcw, Save, Search, Send, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Square, Table, Trash2, TrendingUp, Type, UploadCloud, UserCheck, Users, UserX, Volume2, VolumeX, X } from 'lucide-react';
+import { AppWindow, Archive, Layers, ArrowLeft, ArrowRight, Award, BarChart3, Bell, BookOpen, BookOpenCheck, Calculator, Calendar, CalendarCheck, Camera, Check, CheckCircle2, CheckCheck, CheckSquare, ChevronDown, ChevronUp, CircleHelp, Clock3, Copy, CreditCard, Download, ExternalLink, Eye, FileSpreadsheet, FileText, Filter, Gamepad2, Hand, KeyRound, ListChecks, Lock, LogOut, Mail, Maximize2, MessageCircle, Minimize2, PanelLeftClose, PanelLeftOpen, Paperclip, Pause, Pencil, PenTool, Phone, Play, Plus, Printer, Radio, RefreshCw, RotateCcw, Save, Search, Send, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Square, Table, Trash2, TrendingUp, Type, UploadCloud, UserCheck, Users, UserX, Volume2, VolumeX, X } from 'lucide-react';
 import { PublicPortal } from './components/PublicPortal';
 import { AuthModal, type AuthMode } from './components/AuthModal';
 import { SuperAdminConsole } from './components/SuperAdminConsole';
@@ -9,6 +9,8 @@ import { ClassroomChatWidget, ClassroomChatHeaderButton } from './components/Cla
 import { ClassroomCalendar, type CalendarEventItem } from './components/ClassroomCalendar';
 import { UserGuidePage } from './components/UserGuidePage';
 import { StudentLiveWhiteboard } from './components/StudentLiveWhiteboard';
+import { GamingArenaRoot } from './components/gaming-arena/GamingArenaRoot';
+import { TeacherGamingArena } from './components/gaming-arena/TeacherGamingArena';
 import { getActiveGrades, getDefaultGrade, getActiveSubjects, getDefaultSubject } from './utils/teacherPreferences';
 import { cleanIndianPhoneNumber, openWhatsAppChat, generateScorecardMessage, generateQuizAnnouncementMessage, generateWorksheetAnnouncementMessage } from './utils/whatsapp';
 import { playCountdownWarningSound, playAnswerRevealChime, isQuizSoundEnabled, setQuizSoundEnabled, playTestSound, unlockAudio } from './utils/quizSounds';
@@ -1090,10 +1092,10 @@ function TeacherApp({
   onOpenUserGuide?: () => void;
   onBroadcastGradeChange?: (grade: string | null) => void;
 }) {
-  type TeacherTab = 'overview' | 'ai_assistant' | 'quizzes' | 'worksheets' | 'archive' | 'calendar' | 'whiteboard' | 'students' | 'results' | 'settings' | 'ai_settings';
+  type TeacherTab = 'overview' | 'ai_assistant' | 'quizzes' | 'worksheets' | 'archive' | 'calendar' | 'whiteboard' | 'gaming_arena' | 'students' | 'results' | 'settings' | 'ai_settings';
   const [tab, setTabState] = useState<TeacherTab>(() => {
     const saved = localStorage.getItem('teacher_active_tab') as any;
-    const validTabs: TeacherTab[] = ['overview', 'ai_assistant', 'quizzes', 'worksheets', 'archive', 'calendar', 'whiteboard', 'students', 'results', 'settings', 'ai_settings'];
+    const validTabs: TeacherTab[] = ['overview', 'ai_assistant', 'quizzes', 'worksheets', 'archive', 'calendar', 'whiteboard', 'gaming_arena', 'students', 'results', 'settings', 'ai_settings'];
     if (saved === 'ai_settings') return 'settings';
     if (saved === 'results') return 'students';
     return validTabs.includes(saved) ? saved : 'overview';
@@ -1305,6 +1307,7 @@ function TeacherApp({
           onClick={() => setTab('whiteboard')}
         />
         <NavItem active={tab === 'quizzes'} icon={<BookOpenCheck size={17} />} label="Quizzes and Worksheets" count={activeQuizzes.length} onClick={() => setTab('quizzes')} />
+        <NavItem active={tab === 'gaming_arena'} icon={<Gamepad2 size={17} />} label="Live Gaming Arena" onClick={() => setTab('gaming_arena')} />
         <NavItem active={tab === 'worksheets'} icon={<FileText size={17} />} label="Question Papers" count={activeWorksheets.length} onClick={() => setTab('worksheets')} />
         <NavItem active={tab === 'archive'} icon={<Archive size={17} />} label="Archive" count={archivedQuizzes.length + archivedWorksheets.length} onClick={() => setTab('archive')} />
         <NavItem active={tab === 'students'} icon={<Users size={17} />} label="Students" count={students.length} onClick={() => setTab('students')} />
@@ -1519,6 +1522,7 @@ function TeacherApp({
           />
         </div>
         {tab === 'quizzes' && <QuizManager quizzes={quizzes} selectedQuiz={selectedQuiz} setSelectedQuiz={setSelectedQuiz} liveQuiz={liveQuiz} refresh={refresh} setNotice={setNotice} teacherName={user?.name} onNavigateToAISettings={() => setTab('settings')} onNavigateToArchive={() => setTab('archive')} />}
+        {tab === 'gaming_arena' && <TeacherGamingArena teacher={user} setNotice={setNotice} />}
         {tab === 'worksheets' && <WorksheetsPanel setNotice={setNotice} teacherName={user?.name} onNavigateToAISettings={() => setTab('settings')} onNavigateToArchive={() => setTab('archive')} />}
         {tab === 'archive' && (
           <TeacherArchivePanel
@@ -3715,7 +3719,7 @@ function TeacherWhiteboard({
   );
 }
 
-function tabLabel(tab: string) { return ({ overview: 'Overview', ai_assistant: 'AI Teaching Assistant', calendar: 'Calendar & Reminders', whiteboard: 'Online Whiteboard', quizzes: 'Quizzes and Worksheets', worksheets: 'Question Papers', archive: 'Archive', students: 'Students', results: 'Results', settings: 'Settings', ai_settings: 'Settings' } as Record<string, string>)[tab] ?? tab; }
+function tabLabel(tab: string) { return ({ overview: 'Overview', ai_assistant: 'AI Teaching Assistant', calendar: 'Calendar & Reminders', whiteboard: 'Online Whiteboard', quizzes: 'Quizzes and Worksheets', gaming_arena: 'Live Gaming Arena', worksheets: 'Question Papers', archive: 'Archive', students: 'Students', results: 'Results', settings: 'Settings', ai_settings: 'Settings' } as Record<string, string>)[tab] ?? tab; }
 function NavItem({ active, icon, label, count, onClick }: { active: boolean; icon: React.ReactNode; label: string; count?: number | string; onClick: () => void }) {
   const isLive = count === 'LIVE' || count === 'Live';
   return (
@@ -4527,17 +4531,61 @@ function QuizManager({ quizzes, selectedQuiz, setSelectedQuiz, liveQuiz, refresh
   async function saveQuiz(event: React.FormEvent) {
     event.preventDefault();
     if (!draft) return;
+
+    const cleanTitle = draft.title.trim().slice(0, 120);
+    if (!cleanTitle) {
+      setNotice('Please enter a quiz title.');
+      return;
+    }
+
+    const allowedTypes = new Set(['MCQ', 'FILL_BLANK', 'TRUE_FALSE', 'SOLVE']);
+    const normalizedQuestions: Question[] = [];
+    for (let i = 0; i < draft.questions.length; i++) {
+      const q = draft.questions[i];
+      const cleanPrompt = String(q.prompt || '').trim().slice(0, 1000);
+      if (!cleanPrompt) {
+        setNotice(`Question ${i + 1} needs a question prompt.`);
+        return;
+      }
+
+      const cleanOptions = (Array.isArray(q.options) ? q.options : [])
+        .map((o) => ({ text: String(o.text || '').trim().slice(0, 300), isCorrect: Boolean(o.isCorrect) }))
+        .filter((o) => o.text.length > 0)
+        .slice(0, 8);
+
+      if (cleanOptions.length < 2) {
+        setNotice(`Question ${i + 1} must have at least 2 answer options before saving.`);
+        return;
+      }
+
+      const correctCount = cleanOptions.filter((o) => o.isCorrect).length;
+      const fixedOptions = correctCount === 1
+        ? cleanOptions
+        : cleanOptions.map((o, idx) => ({ ...o, isCorrect: idx === (correctCount > 1 ? cleanOptions.findIndex((x) => x.isCorrect) : 0) }));
+
+      const rawType = String(q.type || 'MCQ').toUpperCase();
+      const safeType = allowedTypes.has(rawType) ? (rawType as QuestionType) : 'SOLVE';
+
+      normalizedQuestions.push({
+        ...q,
+        prompt: cleanPrompt,
+        marks: Math.min(100, Math.max(1, Math.round(Number(q.marks) || 1))),
+        type: safeType,
+        options: fixedOptions,
+      });
+    }
+
     setSaving(true);
     try {
       const body = {
-        title: draft.title,
+        title: cleanTitle,
         grade: draft.grade && draft.grade !== 'All Grades' ? draft.grade : null,
         mode: draft.mode,
         timeLimitSeconds: draft.mode === 'LIVE'
           ? (draft.hasTimer ? (draft.liveTimerSeconds || 30) : null)
           : (draft.hasTimer ? Math.max(60, draft.minutes * 60) : null),
         showResults: draft.showResults,
-        questions: draft.questions
+        questions: normalizedQuestions
       };
       await api(editingId ? `/api/quizzes/${editingId}` : '/api/quizzes', { method: editingId ? 'PUT' : 'POST', body: JSON.stringify(body) });
       setDraft(null); setNotice(editingId ? 'Quiz updated.' : 'Quiz created.'); await refresh();
@@ -4595,16 +4643,22 @@ function QuizManager({ quizzes, selectedQuiz, setSelectedQuiz, liveQuiz, refresh
   }
 
   function handleAIGenerated(result: { title: string; mode: Mode; hasTimer?: boolean; minutes?: number; liveTimerSeconds?: number | null; questions: Question[]; grade?: string; blueprint?: any }) {
+    const allowedTypes = new Set(['MCQ', 'FILL_BLANK', 'TRUE_FALSE', 'SOLVE']);
+    const normalizedQuestions = (result.questions || []).map((q) => ({
+      ...q,
+      type: allowedTypes.has(String(q.type || 'MCQ').toUpperCase()) ? (String(q.type || 'MCQ').toUpperCase() as QuestionType) : 'SOLVE',
+      options: Array.isArray(q.options) ? q.options : [],
+    }));
     setEditingId('');
     setDraft({
-      title: result.title,
+      title: String(result.title || 'AI Generated Quiz').trim().slice(0, 120),
       grade: result.grade || getDefaultGrade(),
       mode: result.mode,
       hasTimer: result.hasTimer ?? false,
       minutes: result.minutes ?? 20,
       liveTimerSeconds: result.liveTimerSeconds ?? 30,
       showResults: true,
-      questions: result.questions,
+      questions: normalizedQuestions,
       blueprint: result.blueprint,
     });
     setShowAIModal(false);
@@ -4720,7 +4774,10 @@ function QuizManager({ quizzes, selectedQuiz, setSelectedQuiz, liveQuiz, refresh
           <div className="panel-title">
             <span className="step-count">{String(index + 2).padStart(2, '0')}</span>
             <div>
-              <h2>Question {index + 1}</h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h2>Question {index + 1}</h2>
+                <QuestionTypeBadge type={question.type} />
+              </div>
               <p>Write prompt and set multiple choice options.</p>
               {(question.assessmentAbility || question.competency || question.difficulty) && (
                 <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
@@ -9933,13 +9990,13 @@ function StudentApp({
   onViewPortal?: () => void;
   onOpenUserGuide?: () => void;
 }) {
-  const [tab, setTabState] = useState<'open' | 'whiteboard' | 'quiz_history' | 'paper_history' | 'calendar'>(() => {
+  const [tab, setTabState] = useState<'open' | 'whiteboard' | 'quiz_history' | 'paper_history' | 'calendar' | 'gaming_arena'>(() => {
     const saved = localStorage.getItem('student_active_tab') as any;
-    const validTabs = ['open', 'whiteboard', 'quiz_history', 'paper_history', 'calendar'];
+    const validTabs = ['open', 'whiteboard', 'quiz_history', 'paper_history', 'calendar', 'gaming_arena'];
     return validTabs.includes(saved) ? saved : 'open';
   });
 
-  const setTab = (newTab: 'open' | 'whiteboard' | 'quiz_history' | 'paper_history' | 'calendar') => {
+  const setTab = (newTab: 'open' | 'whiteboard' | 'quiz_history' | 'paper_history' | 'calendar' | 'gaming_arena') => {
     setTabState(newTab);
     localStorage.setItem('student_active_tab', newTab);
   };
@@ -9981,6 +10038,7 @@ function StudentApp({
   }, [toggleSidebar]);
 
   const [liveWhiteboardInfo, setLiveWhiteboardInfo] = useState<{ isLive: boolean; grade?: string; teacherName?: string } | null>(null);
+  const [liveGameInfo, setLiveGameInfo] = useState<{ isLive: boolean; gameName?: string; roomCode?: string } | null>(null);
 
   useEffect(() => {
     let isMounted = true;
@@ -10015,8 +10073,26 @@ function StudentApp({
       } catch (_) {}
     };
 
+    const checkGamingStatus = async () => {
+      try {
+        const res = await fetch('/api/gaming/live-session', { credentials: 'include' });
+        const data = await res.json();
+        if (isMounted) {
+          if (data && data.isLive && data.session) {
+            setLiveGameInfo(data.session);
+          } else {
+            setLiveGameInfo(null);
+          }
+        }
+      } catch (_) {}
+    };
+
     checkLiveStatus();
-    const interval = window.setInterval(checkLiveStatus, 10000);
+    checkGamingStatus();
+    const interval = window.setInterval(() => {
+      checkLiveStatus();
+      checkGamingStatus();
+    }, 10000);
 
     const socket = io({
       transports: ['websocket', 'polling'],
@@ -10028,6 +10104,16 @@ function StudentApp({
 
     socket.on('connect', () => {
       checkLiveStatus();
+      checkGamingStatus();
+    });
+
+    socket.on('gaming:live_session_update', (data: any) => {
+      if (!isMounted) return;
+      if (data?.isLive && data?.session) {
+        setLiveGameInfo(data.session);
+      } else {
+        setLiveGameInfo(null);
+      }
     });
 
     socket.on('whiteboard:status_update', (data: any) => {
@@ -10654,6 +10740,13 @@ function StudentApp({
             label="Class Calendar"
             onClick={() => setTab('calendar')}
           />
+          <NavItem
+            active={tab === 'gaming_arena'}
+            icon={<Gamepad2 size={17} />}
+            label="Gaming Arena"
+            count={liveGameInfo?.isLive ? 'LIVE' : undefined}
+            onClick={() => setTab('gaming_arena')}
+          />
           {onViewPortal && (
             <NavItem
               active={false}
@@ -10702,7 +10795,7 @@ function StudentApp({
       <main className="workspace">
         <header className="topbar">
           <div className="breadcrumb">
-            Your classroom <span>/</span> <strong>{tab === 'open' ? 'Open Classroom' : tab === 'whiteboard' ? 'Live Whiteboard' : tab === 'quiz_history' ? 'Quiz History' : tab === 'paper_history' ? 'Question Papers History' : 'Class Calendar & Reminders'}</strong>
+            Your classroom <span>/</span> <strong>{tab === 'open' ? 'Open Classroom' : tab === 'whiteboard' ? 'Live Whiteboard' : tab === 'quiz_history' ? 'Quiz History' : tab === 'paper_history' ? 'Question Papers History' : tab === 'gaming_arena' ? 'Gaming Arena' : 'Class Calendar & Reminders'}</strong>
           </div>
           <div className="topbar-actions">
             {onViewPortal && (
@@ -10736,13 +10829,47 @@ function StudentApp({
           </div>
         </header>
 
-        <section className={tab === 'calendar' ? 'content-area student-home-content--calendar' : tab === 'whiteboard' ? 'content-area content-area--whiteboard' : 'student-home-content'}>
+        <section className={tab === 'calendar' ? 'content-area student-home-content--calendar' : tab === 'whiteboard' ? 'content-area content-area--whiteboard' : tab === 'gaming_arena' ? 'content-area content-area--gaming-arena' : 'student-home-content'}>
           {error && <div className="inline-error" style={{ marginBottom: '20px' }}>{error}</div>}
 
           {loading ? (
             <div className="student-loading"><RefreshCw size={17} className="spin" /> Loading...</div>
           ) : (
             <>
+              {liveGameInfo?.isLive && tab !== 'gaming_arena' && (
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '12px 18px',
+                  marginBottom: '20px',
+                  background: 'linear-gradient(90deg, #ecfdf5 0%, #f0fdf4 100%)',
+                  border: '1px solid #10b981',
+                  borderRadius: '12px',
+                  color: '#065f46',
+                  boxShadow: '0 2px 8px rgba(16, 185, 129, 0.15)',
+                  flexWrap: 'wrap',
+                  gap: '12px'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <div style={{ width: 36, height: 36, borderRadius: 8, background: '#10b981', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                      <Gamepad2 size={20} />
+                    </div>
+                    <div>
+                      <strong style={{ fontSize: '14px', display: 'block' }}>🎮 Live Classroom Game Active: {liveGameInfo.gameName}</strong>
+                      <span style={{ fontSize: '12px', color: '#047857' }}>Teacher has opened room {liveGameInfo.roomCode}. Join your classmates!</span>
+                    </div>
+                  </div>
+                  <button
+                    className="button button-primary"
+                    style={{ fontSize: '13px', padding: '6px 16px', background: '#059669', borderColor: '#059669', color: '#fff' }}
+                    onClick={() => setTab('gaming_arena')}
+                  >
+                    Join Live Match
+                  </button>
+                </div>
+              )}
+
               {/* 1. OPEN CLASSROOM (Open Quizzes & Open Question Papers) */}
               {tab === 'open' && (
                 <>
@@ -10920,6 +11047,23 @@ function StudentApp({
                     studentName={user.name || 'Student'}
                     studentGrade={user.grade || 'Grade 10'}
                     teacherId={user.teacherId}
+                    setNotice={setNotice}
+                  />
+                </div>
+              )}
+
+              {/* 6. EDUCATIONAL GAMING ARENA (Grades 5–10) */}
+              {tab === 'gaming_arena' && (
+                <div style={{ marginTop: '0', width: '100%' }}>
+                  <GamingArenaRoot
+                    student={{
+                      id: user.id || 'student-guest',
+                      name: user.name,
+                      grade: user.grade || 'Grade 8',
+                      email: user.email,
+                      teacherId: user.teacherId || undefined,
+                      teacherName: user.teacherName || undefined,
+                    }}
                     setNotice={setNotice}
                   />
                 </div>
