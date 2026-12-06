@@ -3,6 +3,17 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom'],
+          'vendor-pdf': ['jspdf', 'jszip'],
+          'vendor-socket': ['socket.io-client', 'lucide-react'],
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       '/api': 'http://localhost:4000',

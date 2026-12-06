@@ -1,7 +1,10 @@
 import { Router, type Response } from 'express';
 import { PrismaClient } from '@prisma/client';
 
-const prisma = new PrismaClient();
+let prisma!: PrismaClient;
+export function setGamingArenaPrisma(client: PrismaClient) {
+  prisma = client;
+}
 export const gamingArenaRouter = Router();
 
 // Socket.io instance for live classroom gaming events

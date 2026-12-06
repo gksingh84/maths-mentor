@@ -13,18 +13,24 @@ import { Prisma, PrismaClient, type QuizMode } from '@prisma/client';
 import { Server } from 'socket.io';
 import { z } from 'zod';
 import nodemailer from 'nodemailer';
-import { gamingArenaRouter, setGamingArenaSocketServer, setGamingArenaAIQuizGenerator, type AIGameQuestion } from './gamingArena.js';
+import { gamingArenaRouter, setGamingArenaPrisma, setGamingArenaSocketServer, setGamingArenaAIQuizGenerator, type AIGameQuestion } from './gamingArena.js';
 
 const prisma = new PrismaClient();
+setGamingArenaPrisma(prisma);
 const db: any = prisma;
 const app = express();
 const httpServer = createServer(app);
+httpServer.keepAliveTimeout = 65000;
+httpServer.headersTimeout = 66000;
 const io = new Server(httpServer, {
   cors: {
     origin: true,
     credentials: true,
   },
   maxHttpBufferSize: 5e7, // 50MB for whiteboard vectors/slides
+  perMessageDeflate: {
+    threshold: 2048,
+  },
 });
 setGamingArenaSocketServer(io);
 const port = Number(process.env.PORT ?? 4000);
@@ -9513,15 +9519,24 @@ async function syncExistingScoreRecords() {
   }
 }
 
-// Ensure public/uploads exists and serve statically
+// Ensure public/uploads exists and serve statically with proper cache lifetimes
 const uploadsDir = resolve('public/uploads');
 if (!existsSync(uploadsDir)) {
   mkdirSync(uploadsDir, { recursive: true });
 }
-app.use('/uploads', express.static(uploadsDir));
-
-app.use(express.static(resolve('public')));
-app.use(express.static(resolve('dist')));
+app.use('/uploads', express.static(uploadsDir, { maxAge: '7d' }));
+app.use('/assets', express.static(resolve('dist/assets'), { maxAge: '1y', immutable: true }));
+app.use(express.static(resolve('public'), { maxAge: '1d' }));
+app.use(
+  express.static(resolve('dist'), {
+    maxAge: '1h',
+    setHeaders(res, filePath) {
+      if (filePath.endsWith('.html')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+    },
+  })
+);
 app.use((req: Request, res: Response, next: NextFunction) => {
   if (req.path.startsWith('/api/')) return next();
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -9529,7 +9544,26 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => errorResponse(res, error));
 
-setInterval(() => { void finishExpiredAttempts().catch(() => { }); }, 5000).unref();
+// Adaptive expired-attempt sweep: 15s when sockets are active, 120s when idle (saves DB & CPU overnight)
+let isCheckingExpiredAttempts = false;
+function scheduleExpiredAttemptSweep() {
+  const hasActiveClients = io.engine.clientsCount > 0;
+  const delayMs = hasActiveClients ? 15000 : 120000;
+  setTimeout(() => {
+    if (isCheckingExpiredAttempts) {
+      scheduleExpiredAttemptSweep();
+      return;
+    }
+    isCheckingExpiredAttempts = true;
+    void finishExpiredAttempts()
+      .catch(() => {})
+      .finally(() => {
+        isCheckingExpiredAttempts = false;
+        scheduleExpiredAttemptSweep();
+      });
+  }, delayMs).unref();
+}
+scheduleExpiredAttemptSweep();
 async function startServer() {
   try {
     const email = process.env.ADMIN_EMAIL || 'gaurav.kr.singh@hotmail.com';
