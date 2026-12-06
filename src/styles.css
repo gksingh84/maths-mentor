@@ -2544,6 +2544,25 @@ button:disabled {
   font-weight: 600;
 }
 
+.answer-review-row .answer-question-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.answer-review-row .answer-qnum {
+  background: #e2e8f0;
+  color: #334155;
+  padding: 2px 7px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-family: 'Fredoka', sans-serif;
+  font-weight: 600;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
 .result-distribution {
   padding: 18px 22px;
   border-bottom: 2px solid #f1f5f9;
@@ -5237,6 +5256,8 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
   font-size: 13px;
   color: #475569;
 }

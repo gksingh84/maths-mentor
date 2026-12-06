@@ -4855,7 +4855,31 @@ app.get('/api/quizzes/:id/results', adminOnly, async (req: Request, res: Respons
     const quiz = await prisma.quiz.findUnique({ where: { id: parse(objectId, req.params.id) }, include: { questions: { orderBy: { position: 'asc' }, include: { options: { orderBy: { position: 'asc' } } } }, attempts: { include: { student: { select: { id: true, name: true, parentPhone: true, parentName: true } as any }, answers: { include: { question: true, option: true } } }, orderBy: { startedAt: 'asc' } } } });
     if (!quiz) return res.status(404).json({ error: 'Quiz not found.' });
     const totalMarks = quiz.questions.reduce((sum, question) => sum + question.marks, 0);
-    const results = quiz.attempts.map((attempt: any) => ({ id: attempt.id, studentId: attempt.studentId, name: attempt.student?.name || 'Student', parentPhone: attempt.student?.parentPhone || null, parentName: attempt.student?.parentName || null, status: attempt.status, startedAt: attempt.startedAt, submittedAt: attempt.submittedAt, score: attempt.score, totalMarks, answers: attempt.answers.map((answer: any) => ({ questionId: answer.questionId, question: answer.question.prompt, response: answer.option.text, correct: answer.option.isCorrect, marks: answer.question.marks })) }));
+    const results = quiz.attempts.map((attempt: any) => {
+      const sortedAnswers = [...attempt.answers].sort(
+        (a: any, b: any) => (a.question?.position ?? 0) - (b.question?.position ?? 0)
+      );
+      return {
+        id: attempt.id,
+        studentId: attempt.studentId,
+        name: attempt.student?.name || 'Student',
+        parentPhone: attempt.student?.parentPhone || null,
+        parentName: attempt.student?.parentName || null,
+        status: attempt.status,
+        startedAt: attempt.startedAt,
+        submittedAt: attempt.submittedAt,
+        score: attempt.score,
+        totalMarks,
+        answers: sortedAnswers.map((answer: any, idx: number) => ({
+          questionId: answer.questionId,
+          questionNumber: typeof answer.question?.position === 'number' ? answer.question.position + 1 : idx + 1,
+          question: answer.question.prompt,
+          response: answer.option.text,
+          correct: answer.option.isCorrect,
+          marks: answer.question.marks,
+        })),
+      };
+    });
     const distribution = quiz.questions.map((question) => ({ question: question.prompt, options: question.options.map((option) => ({ text: option.text, correct: option.isCorrect, count: quiz.attempts.reduce((count, attempt) => count + attempt.answers.filter((answer) => answer.optionId === option.id).length, 0) })) }));
     res.json({ quiz: { id: quiz.id, title: quiz.title, mode: quiz.mode, status: quiz.status }, results, distribution });
   } catch (error) { errorResponse(res, error); }

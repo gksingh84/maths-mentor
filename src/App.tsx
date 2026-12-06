@@ -62,6 +62,7 @@ type QuizDraft = {
   showResults: boolean;
   questions: Question[];
   blueprint?: any;
+  generatedAt?: string;
 };
 import { TeacherAIAssistant } from './components/TeacherAIAssistant';
 export const ALL_STUDENT_GRADES = ['Grade 1', 'Grade 2', 'Grade 3', 'Grade 4', 'Grade 5', 'Grade 6', 'Grade 7', 'Grade 8', 'Grade 9', 'Grade 10', 'Grade 11', 'Grade 12'];
@@ -91,7 +92,7 @@ export const ALL_ACADEMIC_SUBJECTS = [
 const newDraft = (): QuizDraft => ({ title: '', grade: getDefaultGrade(), mode: 'LIVE', hasTimer: false, minutes: 20, liveTimerSeconds: 30, showResults: true, questions: [emptyQuestion()] });
 type StudentQuiz = { id: string; title: string; grade?: string | null; mode: Mode; status: Status; timeLimitSeconds: number | null; questionCount: number; totalMarks?: number; attempt: { status: string; deadlineAt: string | null; score: number | null; submittedAt?: string | null } | null };
 type ActiveQuiz = { id: string; title: string; grade?: string | null; mode: Mode; status: Status; timeLimitSeconds: number | null; showResults: boolean; currentQuestionIndex: number; currentAnswerRevealed: boolean; questionCount?: number; totalMarks?: number; questions: Question[]; timer?: LiveTimerState | null; attempt: { status: string; deadlineAt: string | null; score: number | null; answers: { questionId: string; optionId: string }[] } | null };
-type Result = { id: string; studentId?: string; name: string; status: string; submittedAt: string | null; score: number | null; totalMarks: number; parentPhone?: string | null; parentName?: string | null; answers: { question: string; response: string; correct: boolean; marks: number }[] };
+type Result = { id: string; studentId?: string; name: string; status: string; submittedAt: string | null; score: number | null; totalMarks: number; parentPhone?: string | null; parentName?: string | null; answers: { questionId?: string; questionNumber?: number; question: string; response: string; correct: boolean; marks: number }[] };
 type LiveStats = { answered: number; participants: number; distribution: { optionId: string; count: number }[]; responses: { name: string; optionId: string; text: string }[] };
 
 type WorksheetSubmission = {
@@ -4443,7 +4444,7 @@ function QuizList({ quizzes, onEdit, onSelect, onOpenAI, onRefresh, setNotice, o
     catch (cause) { setNotice(cause instanceof Error ? cause.message : 'Unable to delete quiz.'); }
   }
   if (!quizzes.length) return <div className="empty-state"><span className="empty-icon"><Sparkles size={26} /></span><h3>Your first quiz starts here.</h3><p>Build a live classroom round or generate an AI quiz in seconds.</p><div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', justifyContent: 'center' }}><button className="button button-primary" onClick={onOpenAI}><Sparkles size={17} /> Generate with AI</button><button className="button button-secondary" onClick={() => onEdit({ id: '', title: '', mode: 'LIVE', status: 'DRAFT', currentQuestionIndex: 0, currentAnswerRevealed: false, timeLimitSeconds: null, showResults: true })}><Plus size={16} /> Create manually</button></div></div>;
-  return <div className="quiz-list">{quizzes.map((quiz) => <article className="quiz-row" key={quiz.id}><div className={`quiz-mode-icon ${quiz.mode === 'LIVE' ? 'mode-live' : 'mode-timed'}`}>{quiz.mode === 'LIVE' ? <Radio size={19} /> : <Clock3 size={19} />}</div><button className="quiz-row-main" onClick={() => onSelect(quiz)}><strong>{quiz.title}</strong><span>{quiz.mode === 'LIVE' ? (quiz.timeLimitSeconds ? `${quiz.timeLimitSeconds}s timer · Live classroom` : 'Live classroom') : quiz.timeLimitSeconds !== null ? `${Math.round(quiz.timeLimitSeconds / 60)} min · Self-paced` : 'Self Paced'} <i /> {quiz._count?.questions ?? 0} questions <i /> {quiz._count?.attempts ?? 0} attempts</span></button><StatusPill status={quiz.status} /><div className="quiz-row-actions">{onRestart && <button className="icon-button" title="Restart quiz for unsubmitted students (reset to Question 1)" aria-label={`Restart ${quiz.title}`} onClick={() => onRestart(quiz)}><RotateCcw size={15} /></button>}<button className="icon-button" title="Edit quiz" aria-label={`Edit ${quiz.title}`} disabled={quiz.status === 'ACTIVE'} onClick={() => onEdit(quiz)}><Pencil size={15} /></button><button className="icon-button danger-hover" title="Delete quiz" aria-label={`Delete ${quiz.title}`} onClick={() => void remove(quiz)}><Trash2 size={15} /></button></div></article>)}</div>;
+  return <div className="quiz-list">{quizzes.map((quiz) => <article className="quiz-row" key={quiz.id}><div className={`quiz-mode-icon ${quiz.mode === 'LIVE' ? 'mode-live' : 'mode-timed'}`}>{quiz.mode === 'LIVE' ? <Radio size={19} /> : <Clock3 size={19} />}</div><button className="quiz-row-main" onClick={() => onSelect(quiz)}><strong>{quiz.title}</strong><span>{quiz.mode === 'LIVE' ? (quiz.timeLimitSeconds ? `${quiz.timeLimitSeconds}s timer · Live classroom` : 'Live classroom') : quiz.timeLimitSeconds !== null ? `${Math.round(quiz.timeLimitSeconds / 60)} min · Self-paced` : 'Self Paced'} <i /> {quiz._count?.questions ?? 0} questions <i /> {quiz._count?.attempts ?? 0} attempts{quiz.createdAt ? <> <i /> Created: {new Date(quiz.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</> : null}</span></button><StatusPill status={quiz.status} /><div className="quiz-row-actions">{onRestart && <button className="icon-button" title="Restart quiz for unsubmitted students (reset to Question 1)" aria-label={`Restart ${quiz.title}`} onClick={() => onRestart(quiz)}><RotateCcw size={15} /></button>}<button className="icon-button" title="Edit quiz" aria-label={`Edit ${quiz.title}`} disabled={quiz.status === 'ACTIVE'} onClick={() => onEdit(quiz)}><Pencil size={15} /></button><button className="icon-button danger-hover" title="Delete quiz" aria-label={`Delete ${quiz.title}`} onClick={() => void remove(quiz)}><Trash2 size={15} /></button></div></article>)}</div>;
 }
 function StatusPill({ status }: { status: Status }) { return <span className={`status-pill status-${status.toLowerCase()}`}><i />{status === 'ACTIVE' ? 'Live' : status === 'CLOSED' ? 'Finished' : 'Draft'}</span>; }
 
@@ -4518,7 +4519,8 @@ function QuizManager({ quizzes, selectedQuiz, setSelectedQuiz, liveQuiz, refresh
         minutes: Math.max(1, Math.round((full.timeLimitSeconds ?? 1200) / 60)),
         liveTimerSeconds: full.mode === 'LIVE' && full.timeLimitSeconds ? full.timeLimitSeconds : 30,
         showResults: full.showResults,
-        questions: full.questions ?? [emptyQuestion()]
+        questions: full.questions ?? [emptyQuestion()],
+        generatedAt: full.createdAt,
       });
     } catch (cause) { setNotice(cause instanceof Error ? cause.message : 'Unable to open this quiz.'); }
   }
@@ -4660,6 +4662,7 @@ function QuizManager({ quizzes, selectedQuiz, setSelectedQuiz, liveQuiz, refresh
       showResults: true,
       questions: normalizedQuestions,
       blueprint: result.blueprint,
+      generatedAt: new Date().toISOString(),
     });
     setShowAIModal(false);
     setNotice(`✨ AI Assessment generated for ${result.grade || getDefaultGrade()} aligned with NCERT-PARAKH 2025 guidelines! Review and save below.`);
@@ -4875,7 +4878,7 @@ function QuizManager({ quizzes, selectedQuiz, setSelectedQuiz, liveQuiz, refresh
         </div>)}
         <button type="button" className="add-question" onClick={() => setDraft({ ...draft, questions: [...draft.questions, emptyQuestion()] })}><span><Plus size={16} /></span> Add another question</button>
       </div>
-      <aside className="editor-aside"><div className="aside-note"><span><CircleHelp size={17} /></span><strong>A clear question goes a long way.</strong><p>Keep wording simple, and use answer options that are easy to scan on a phone.</p></div><div className="summary-box"><span className="overline">Quiz summary</span><div><BookOpenCheck size={15} /> {draft.questions.length} question{draft.questions.length === 1 ? '' : 's'}</div><div>{draft.mode === 'LIVE' ? <Radio size={15} /> : <Clock3 size={15} />} {draft.mode === 'LIVE' ? 'Live classroom' : `${draft.minutes} minute timer`}</div></div></aside>
+      <aside className="editor-aside"><div className="aside-note"><span><CircleHelp size={17} /></span><strong>A clear question goes a long way.</strong><p>Keep wording simple, and use answer options that are easy to scan on a phone.</p></div><div className="summary-box"><span className="overline">Quiz summary</span><div><BookOpenCheck size={15} /> {draft.questions.length} question{draft.questions.length === 1 ? '' : 's'}</div><div>{draft.mode === 'LIVE' ? <Radio size={15} /> : <Clock3 size={15} />} {draft.mode === 'LIVE' ? 'Live classroom' : `${draft.minutes} minute timer`}</div>{draft.generatedAt && <div><Calendar size={15} /> {editingId ? 'Created' : 'Generated'}: {new Date(draft.generatedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</div>}</div></aside>
     </form>
   </section>;
 
@@ -5466,6 +5469,9 @@ function QuizManager({ quizzes, selectedQuiz, setSelectedQuiz, liveQuiz, refresh
                 <div className="worksheet-card-stats">
                   <span>Questions: <strong>{quiz._count?.questions ?? 0}</strong></span>
                   <span>Attempts: <strong>{quiz._count?.attempts ?? 0}</strong></span>
+                  {quiz.createdAt && (
+                    <span>Created: <strong>{new Date(quiz.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</strong></span>
+                  )}
                 </div>
               </div>
 
@@ -6019,6 +6025,9 @@ function TeacherArchivePanel({
                 <div className="worksheet-card-stats" style={{ margin: '8px 0 8px 0' }}>
                   <span>Questions: <strong>{quiz._count?.questions ?? 0}</strong></span>
                   <span>Student Attempts: <strong>{quiz._count?.attempts ?? 0}</strong></span>
+                  {quiz.createdAt && (
+                    <span>Created: <strong>{new Date(quiz.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</strong></span>
+                  )}
                 </div>
               </div>
 
@@ -9654,7 +9663,7 @@ function ResultsPanel({
               </option>
               {filteredQuizzes.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.title}{item.grade ? ` · ${item.grade}` : ''}
+                  {item.title}{item.grade ? ` · ${item.grade}` : ''}{item.createdAt ? ` · ${new Date(item.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}
                 </option>
               ))}
             </select>
@@ -9676,7 +9685,11 @@ function ResultsPanel({
               <div className="panel-heading panel-heading-toggle" onClick={() => setShowStudentScores((prev) => !prev)}>
                 <div>
                   <h2>Student scores</h2>
-                  <p>{quiz.title} · {results.length} participants</p>
+                  <p>
+                    {quiz.title}
+                    {quiz.createdAt ? ` · ${new Date(quiz.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}
+                    {` · ${results.length} participants`}
+                  </p>
                 </div>
                 <div className="toggle-arrow" title={showStudentScores ? 'Hide student scores' : 'Show student scores'}>
                   {showStudentScores ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
@@ -9750,12 +9763,15 @@ function ResultsPanel({
                             </div>
                             {result.answers.length ? (
                               result.answers.map((answer, answerIndex) => (
-                                <div className="answer-review-row" key={answerIndex}>
+                                <div className="answer-review-row" key={answer.questionId || answerIndex}>
                                   <span className={`answer-mark ${answer.correct ? 'mark-correct' : 'mark-wrong'}`}>
                                     {answer.correct ? <Check size={13} /> : <X size={13} />}
                                   </span>
                                   <div>
-                                    <strong>{answer.question}</strong>
+                                    <div className="answer-question-title">
+                                      <span className="answer-qnum">Q{answer.questionNumber ?? answerIndex + 1}</span>
+                                      <strong>{answer.question}</strong>
+                                    </div>
                                     <span>{answer.response} · {answer.correct ? `${answer.marks} point${answer.marks === 1 ? '' : 's'}` : 'Incorrect'}</span>
                                   </div>
                                 </div>
